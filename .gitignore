@@ -1,0 +1,17 @@
+# Whitelist: only the published sources are tracked.
+/*
+!/.gitignore
+!/README.md
+!/LICENSE
+!/drivers/
+/drivers/*
+!/drivers/kbuild.mk
+!/drivers/hg100-audio/
+/drivers/hg100-audio/*
+!/drivers/hg100-audio/Makefile
+!/drivers/hg100-audio/hg100-*.c
+/drivers/hg100-audio/*.mod.c
+!/package/
+/package/*
+!/package/hg100-audio/
+!/package/hg100-ring/

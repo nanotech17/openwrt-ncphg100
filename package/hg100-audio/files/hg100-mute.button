@@ -1,0 +1,16 @@
+#!/bin/sh
+# NCP-HG100 mic touch button (installed as /etc/rc.button/BTN_1): speaker mute
+# on/off. The button is a toggle switch that sends one event per touch, so
+# every event flips the mute. Muting turns off both codec PCM mixer inputs;
+# DAPM then also powers down the amplifier. The mute is off after boot.
+
+if amixer sget 'Left HP Mixer Left PCM' | grep -q '\[on\]'; then
+	state=off
+else
+	state=on
+fi
+amixer -q sset 'Left HP Mixer Left PCM' "$state"
+amixer -q sset 'Right HP Mixer Right PCM' "$state"
+[ "$state" = off ] && logger -t hg100-audio "speaker muted" || logger -t hg100-audio "speaker unmuted"
+
+return 0

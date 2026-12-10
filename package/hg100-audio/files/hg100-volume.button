@@ -1,0 +1,13 @@
+#!/bin/sh
+# NCP-HG100 touch volume buttons (installed as /etc/rc.button/volume_up and
+# /etc/rc.button/volume_down). One touch = 2 steps = 3 dB; the driver caps the
+# speaker at -18 dB. Repeats while held are ignored (only "pressed" acts).
+
+[ "$ACTION" = pressed ] || return 0
+
+case "$BUTTON" in
+volume_up) amixer -q sset Speaker 2+ ;;
+volume_down) amixer -q sset Speaker 2- ;;
+esac
+
+return 0

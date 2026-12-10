@@ -1,0 +1,61 @@
+#!/bin/sh /etc/rc.common
+# Load the NCP-HG100 speaker modules at the end of boot (prototype).
+#
+# Crash guard: a marker file is created before loading and removed after
+# loading finishes. If a module crashes the kernel (panic -> reboot), the
+# marker is still there at the next boot and loading is skipped, so the
+# device cannot get stuck in a reboot loop. Remove the marker to retry:
+#   rm /etc/hg100-audio.loading && /etc/init.d/hg100-audio start
+
+START=99
+STOP=10
+
+MODULES="hg100-board hg100-adcc hg100-rt5628 hg100-i2s hg100-card"
+MODULES_REVERSE="hg100-card hg100-i2s hg100-rt5628 hg100-adcc hg100-board"
+MARKER=/etc/hg100-audio.loading
+
+is_loaded() {
+	grep -q "^$(echo "$1" | tr - _) " /proc/modules
+}
+
+enable_touch_buttons() {
+	# The touch controller (I2C 1-0014) starts in boot mode and reports no
+	# touches until register 0x0f is set to 1.
+	if i2cset -y 1 0x14 0x0f 1 && [ "$(i2cget -y 1 0x14 0x0f)" = 0x01 ]; then
+		logger -t hg100-audio "touch buttons enabled"
+	else
+		logger -t hg100-audio "cannot enable touch buttons"
+	fi
+}
+
+start() {
+	local module
+
+	enable_touch_buttons
+
+	if [ -e "$MARKER" ]; then
+		logger -t hg100-audio "previous load did not finish, not loading (remove $MARKER to retry)"
+		return 1
+	fi
+
+	touch "$MARKER"
+	sync
+	for module in $MODULES; do
+		is_loaded "$module" && continue
+		if ! insmod "$module"; then
+			logger -t hg100-audio "cannot load $module"
+			break
+		fi
+	done
+	rm -f "$MARKER"
+	sync
+	is_loaded hg100-card && logger -t hg100-audio "speaker ready"
+}
+
+stop() {
+	local module
+
+	for module in $MODULES_REVERSE; do
+		is_loaded "$module" && rmmod "$module"
+	done
+}

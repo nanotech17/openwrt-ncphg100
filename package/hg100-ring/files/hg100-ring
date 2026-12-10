@@ -1,0 +1,473 @@
+#!/bin/sh
+# hg100-ring: control the Sony NCP-HG100 outer LED ring.
+#
+# The ring (28 RGB LEDs) is driven by the board MCU (Nuvoton MINI54FDE,
+# I2C bus 1, address 0x15, firmware mcu_025). Findings this script relies on
+# (see docs/STATUS.md of the hg100 project):
+#   reg 0x00  pattern select (high nibble = pattern, low nibble = start corner)
+#   reg 0x01  animation speed 0-50 (smaller = faster)
+#   reg 0x0A-0x0C  1st colour R/G/B, reg 0x10-0x12  2nd colour R/G/B
+#   Colour writes change the colour table of the LAST SELECTED pattern inside
+#   the MCU and persist until the MCU is reset, so this script always writes
+#   the colours right after selecting a pattern (defaults when none is given).
+#   2nd colour exists only for patterns 0x1X-0x3X; writing it while another
+#   pattern is selected lands outside the MCU colour table, so it is never done.
+#   Fan registers (0x02, 0x13) and bootloader (0x0F) are never written.
+
+BUS=1
+ADDR=0x15
+LOCK=/var/lock/hg100-ring.lock
+STATE=/tmp/hg100-ring.state
+TIMER=/tmp/hg100-ring.timer	# "<pid> <token> <expiry epoch>" of the pending auto-off
+LOOP=/tmp/hg100-ring.loop	# pid of the running rainbow loop
+FADE=/tmp/hg100-ring.fade	# fade request (seconds) read by rainbow.uc
+LIB=${HG100_RING_LIB:-/usr/share/hg100-ring}
+RAINBOW=$LIB/rainbow.uc
+FADER=$LIB/fade.uc
+
+usage() {
+	cat <<'EOF'
+Usage: hg100-ring <command> [arguments]
+
+  on <colour> [brightness%]       solid colour
+  blink <colour> [brightness%]    blinking colour
+  color <colour> [brightness%]    change the colour of the current on/blink/effect
+                                  (1st colour) without restarting it;
+                                  after rainbow it stops the cycle (solid colour)
+  off [--fade <0-10>]             turn the ring off (--fade: fade out over
+                                  the given seconds first, default 0)
+  rainbow [options]               whole ring cycles through the hue circle
+      --period <2-600>    seconds per cycle (default 10)
+      --brightness <0-100>
+  effect <name> [options]         animated pattern
+      run     two lights run from a corner to the opposite corner (once)
+      wipe    wipe from the 1st to the 2nd colour (once)
+      chase   alternating background, light runs corner to corner (repeats)
+      pulse   alternating dark/bright (repeats)
+      circle  solid background, light runs corner to corner (repeats)
+    options:
+      --color <colour>    background (1st) colour
+      --color2 <colour>   moving light (2nd) colour; run/wipe/chase only
+                          (chase also sets the light colour of circle)
+      --corner <tl|tr|br|bl>  start corner (run/wipe/chase), seen from above
+      --brightness <0-100>    applied to both colours
+      --speed <0-50>      animation speed (smaller = faster)
+  speed <0-50>                    animation speed (smaller = faster)
+  status                          last command applied by this script
+  reset                           restore all factory colours, speed 5, off
+
+  --duration <1-86400>  (on, blink, effect, rainbow) turn the ring off after
+                        the given number of seconds; any later on/blink/effect/
+                        rainbow/off/reset cancels it, color and speed keep it
+  --fade <0-10>         (with --duration) fade-out seconds at the end of the
+                        duration, default 1; 0 = turn off at once. blink and
+                        effect switch to the solid 1st colour for the fade
+
+Colours: red green blue white yellow cyan magenta orange purple,
+         #RRGGBB, or R,G,B (0-255 each). Brightness defaults to 100.
+EOF
+}
+
+die() {
+	echo "hg100-ring: $*" >&2
+	exit 1
+}
+
+write_reg() {
+	[ -n "$1" ] && [ -n "$2" ] || die "internal error: empty register or value"
+	i2cset -y "$BUS" "$ADDR" "$1" "$2" || die "I2C write failed (register $1)"
+}
+
+is_uint() {
+	case "$1" in
+		''|*[!0-9]*) return 1 ;;
+	esac
+	return 0
+}
+
+check_range() { # value min max name
+	is_uint "$1" && [ "$1" -ge "$2" ] && [ "$1" -le "$3" ] || die "$4 must be $2-$3: '$1'"
+}
+
+# parse_color <colour> <brightness%>  -> sets RED GREEN BLUE
+parse_color() {
+	local spec="$1" pct="$2" hex
+	case "$spec" in
+		red)     set -- 255 0 0 ;;
+		green)   set -- 0 255 0 ;;
+		blue)    set -- 0 0 255 ;;
+		white)   set -- 255 255 255 ;;
+		yellow)  set -- 255 255 0 ;;
+		cyan)    set -- 0 255 255 ;;
+		magenta) set -- 255 0 255 ;;
+		orange)  set -- 255 128 0 ;;
+		purple)  set -- 128 0 255 ;;
+		\#*)
+			hex="${spec#\#}"
+			case "$hex" in
+				[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]) ;;
+				*) die "bad colour '$spec' (use #RRGGBB)" ;;
+			esac
+			set -- $(printf '%d %d %d' "0x$(echo "$hex" | cut -c1-2)" \
+				"0x$(echo "$hex" | cut -c3-4)" "0x$(echo "$hex" | cut -c5-6)")
+			;;
+		*,*,*)
+			local old_ifs="$IFS"
+			IFS=,
+			set -- $spec
+			IFS="$old_ifs"
+			[ $# -eq 3 ] || die "bad colour '$spec' (use R,G,B)"
+			;;
+		*) die "unknown colour '$spec'" ;;
+	esac
+	check_range "$1" 0 255 "red"
+	check_range "$2" 0 255 "green"
+	check_range "$3" 0 255 "blue"
+	check_range "$pct" 0 100 "brightness"
+	RED=$(( $1 * pct / 100 ))
+	GREEN=$(( $2 * pct / 100 ))
+	BLUE=$(( $3 * pct / 100 ))
+}
+
+write_color1() {
+	write_reg 0x0a "$1"; write_reg 0x0b "$2"; write_reg 0x0c "$3"
+}
+
+write_color2() {
+	write_reg 0x10 "$1"; write_reg 0x11 "$2"; write_reg 0x12 "$3"
+}
+
+save_state() {
+	echo "$*" > "$STATE"
+}
+
+# select_pattern <value> <r> <g> <b> [<r2> <g2> <b2>]
+# Stops a running rainbow loop first, since it writes the same registers.
+select_pattern() {
+	cancel_loop
+	write_reg 0x00 "$1"
+	write_color1 "$2" "$3" "$4"
+	[ -n "$5" ] && write_color2 "$5" "$6" "$7"
+	return 0
+}
+
+cmd_solid() { # pattern name colour [brightness]
+	local pattern="$1" name="$2"
+	[ -n "$3" ] || die "$name: colour required"
+	parse_color "$3" "${4:-100}"
+	select_pattern "$pattern" $RED $GREEN $BLUE
+	save_state "$name $RED,$GREEN,$BLUE"
+}
+
+cmd_color() {
+	[ -n "$1" ] || die "color: colour required"
+	local current
+	current=$(cut -d' ' -f1 "$STATE" 2>/dev/null)
+	case "$current" in
+		on|blink|effect|rainbow) ;;
+		*) die "color: the ring is not on (use 'on' or 'blink' first)" ;;
+	esac
+	parse_color "$1" "${2:-100}"
+	cancel_loop
+	write_color1 $RED $GREEN $BLUE
+	if [ "$current" = rainbow ]; then
+		# rainbow runs on the solid pattern, so the ring is now solid
+		save_state "on $RED,$GREEN,$BLUE"
+	else
+		save_state "$(sed "s/ [0-9]*,[0-9]*,[0-9]*/ $RED,$GREEN,$BLUE/" "$STATE")"
+	fi
+}
+
+cmd_off() {
+	# 0xB0 is the "off" pattern; keep its colour table at the factory 0,0,0
+	select_pattern 0xb0 0 0 0
+	save_state "off"
+}
+
+cmd_speed() {
+	check_range "$1" 0 50 "speed"
+	write_reg 0x01 "$1"
+	echo "$1" > "$STATE.speed"
+}
+
+# corner_index <effect> <corner>: start corner -> low nibble in CORNER_INDEX.
+# Observed from above (2026-12-03): run 0=tr 1=br 3=tl, wipe 0=bl 1=tl 2=tr,
+# chase 0=bl 2=tr 3=br; each +1 moves one corner clockwise.
+# (Not called in a subshell, so die really ends the script.)
+corner_index() {
+	local order
+	case "$1" in
+		run)        order="tr br bl tl" ;;
+		wipe|chase) order="bl tl tr br" ;;
+		*) die "--corner is not supported for $1" ;;
+	esac
+	local i=0 c
+	for c in $order; do
+		if [ "$c" = "$2" ]; then
+			CORNER_INDEX=$i
+			return
+		fi
+		i=$((i + 1))
+	done
+	die "corner must be tl, tr, br or bl: '$2'"
+}
+
+cmd_effect() {
+	local name="$1" base color color2 corner pct=100 speed
+	[ -n "$name" ] || die "effect: name required"
+	shift
+	while [ $# -gt 0 ]; do
+		[ -n "$2" ] || die "effect: $1 needs a value"
+		case "$1" in
+			--color) color="$2" ;;
+			--color2) color2="$2" ;;
+			--corner) corner="$2" ;;
+			--brightness) pct="$2" ;;
+			--speed) speed="$2" ;;
+			*) die "effect: unknown option '$1'" ;;
+		esac
+		shift 2
+	done
+	# factory colours of each pattern (MCU firmware table)
+	local c1="0,0,255" c2=""
+	case "$name" in
+		run)    base=0x10; c2="0,240,255" ;;
+		wipe)   base=0x20; c2="0,240,255" ;;
+		chase)  base=0x30; c2="0,240,255" ;;
+		pulse)  base=0x40; c1="0,255,255" ;;
+		circle) base=0xe0; c1="100,160,220" ;;
+		*) die "unknown effect '$name'" ;;
+	esac
+	[ -n "$color2" ] && [ -z "$c2" ] && die "--color2 is not supported for $name"
+	local value=$base
+	if [ -n "$corner" ]; then
+		corner_index "$name" "$corner"
+		value=$(printf '0x%x' $(( base + CORNER_INDEX )))
+	fi
+	[ -n "$speed" ] && cmd_speed "$speed"
+	parse_color "${color:-$c1}" "$pct"
+	local r1=$RED g1=$GREEN b1=$BLUE
+	if [ -n "$c2" ]; then
+		parse_color "${color2:-$c2}" "$pct"
+		select_pattern "$value" $r1 $g1 $b1 $RED $GREEN $BLUE
+		save_state "effect $r1,$g1,$b1 $name pattern=$value color2=$RED,$GREEN,$BLUE"
+	else
+		select_pattern "$value" $r1 $g1 $b1
+		save_state "effect $r1,$g1,$b1 $name pattern=$value"
+	fi
+}
+
+cmd_rainbow() {
+	local period=10 pct=100
+	while [ $# -gt 0 ]; do
+		[ -n "$2" ] || die "rainbow: $1 needs a value"
+		case "$1" in
+			--period) period="$2" ;;
+			--brightness) pct="$2" ;;
+			*) die "rainbow: unknown option '$1'" ;;
+		esac
+		shift 2
+	done
+	check_range "$period" 2 600 "period"
+	check_range "$pct" 0 100 "brightness"
+	[ -r "$RAINBOW" ] || die "rainbow: $RAINBOW not found"
+	select_pattern 0xa0 $(( 255 * pct / 100 )) 0 0
+	rm -f "$FADE"
+	# own session so that cancel_loop can stop it with its process group
+	setsid ucode "$RAINBOW" "$period" "$pct" </dev/null >/dev/null 2>&1 9>&- &
+	echo "$!" > "$LOOP"
+	save_state "rainbow period=$period brightness=$pct"
+}
+
+cancel_loop() {
+	local pid i=0
+	[ -f "$LOOP" ] || return 0
+	pid=$(cat "$LOOP")
+	# only kill it if the pid still belongs to the loop (no stale pid reuse)
+	if [ -n "$pid" ] && grep -q rainbow "/proc/$pid/cmdline" 2>/dev/null; then
+		kill -TERM "-$pid" 2>/dev/null
+		# wait until it is gone so that it cannot write after us
+		while grep -q rainbow "/proc/$pid/cmdline" 2>/dev/null && [ $i -lt 1000 ]; do
+			i=$((i + 1))
+		done
+	fi
+	rm -f "$LOOP" "$FADE"
+}
+
+# fade_out <seconds>: fade the current on/blink/effect/rainbow to black.
+# Does not turn the ring off; the caller does that afterwards.
+fade_out() {
+	local secs="$1" kind color
+	[ "$secs" -gt 0 ] 2>/dev/null || return 0
+	kind=$(cut -d' ' -f1 "$STATE" 2>/dev/null)
+	case "$kind" in
+		rainbow)
+			# rainbow.uc fades itself (hue keeps moving) and then exits
+			[ -f "$LOOP" ] || return 0
+			echo "$secs" > "$FADE"
+			sleep "$secs"
+			;;
+		on|blink|effect)
+			color=$(cut -d' ' -f2 "$STATE" | tr ',' ' ')
+			# blink/effect: colour writes restart the MCU animation, so
+			# fade on the solid pattern instead
+			[ "$kind" = on ] || select_pattern 0xa0 $color
+			ucode "$FADER" "$secs" $color
+			;;
+	esac
+}
+
+cmd_status() {
+	if [ -f "$STATE" ]; then
+		echo "state: $(cat "$STATE")"
+	else
+		echo "state: unknown (nothing applied since boot)"
+	fi
+	echo "speed: $(cat "$STATE.speed" 2>/dev/null || echo 'unknown')"
+	if [ -f "$TIMER" ]; then
+		echo "timer: off in $(( $(cut -d' ' -f3 "$TIMER") - $(date +%s) )) s"
+	fi
+}
+
+# Auto-off timer. The timer runs in its own session (setsid) so that
+# cancel_timer can stop both the shell and its sleep via the process group.
+# A token guards against a timer that fires while a newer command runs.
+# start_timer <duration> <fade>: the fade starts <fade> s before the end so
+# that the ring is dark when <duration> has passed.
+start_timer() {
+	local token self fade="$2"
+	[ "$fade" -gt "$1" ] && fade="$1"
+	token="$$.$(date +%s)"
+	self=$(readlink -f "$0")
+	setsid sh -c 'sleep "$1"; exec "$2" _expire "$3" "$4"' hg100-ring-timer \
+		"$(( $1 - fade ))" "$self" "$token" "$fade" </dev/null >/dev/null 2>&1 9>&- &
+	echo "$! $token $(( $(date +%s) + $1 ))" > "$TIMER"
+}
+
+cancel_timer() {
+	local pid
+	[ -f "$TIMER" ] || return 0
+	pid=$(cut -d' ' -f1 "$TIMER")
+	# only kill it if the pid still belongs to our timer (no stale pid reuse)
+	if [ -n "$pid" ] && grep -q hg100-ring "/proc/$pid/cmdline" 2>/dev/null; then
+		kill -TERM "-$pid" 2>/dev/null
+		# it may be fading: wait until it is gone so that it cannot write after us
+		local i=0
+		while grep -q hg100-ring "/proc/$pid/cmdline" 2>/dev/null && [ $i -lt 1000 ]; do
+			i=$((i + 1))
+		done
+	fi
+	rm -f "$TIMER"
+}
+
+# cmd_expire <token> <fade>: run by the timer. The fade runs WITHOUT the lock
+# so that a new command can cancel it (cancel_timer kills this process group).
+cmd_expire() {
+	[ "$(cut -d' ' -f2 "$TIMER" 2>/dev/null)" = "$1" ] || exit 0
+	fade_out "$2"
+	exec 9>"$LOCK"
+	flock 9 || die "cannot lock $LOCK"
+	[ "$(cut -d' ' -f2 "$TIMER" 2>/dev/null)" = "$1" ] || exit 0
+	rm -f "$TIMER"
+	cmd_off
+}
+
+cmd_off_fade() {
+	local fade=0
+	if [ $# -gt 0 ]; then
+		[ "$1" = "--fade" ] && [ -n "$2" ] && [ $# -eq 2 ] || die "usage: off [--fade <0-10>]"
+		fade="$2"
+		check_range "$fade" 0 10 "fade"
+	fi
+	cancel_timer	# a timer fading at the same time must not interfere
+	fade_out "$fade"
+	cmd_off
+}
+
+cmd_reset() {
+	# factory colour tables of mcu_025 (1st colour per pattern, 2nd for 0x00-0x40)
+	cancel_loop
+	write_reg 0x00 0x00; write_color2 100 160 220
+	select_pattern 0x10 0 0 255 0 240 255
+	select_pattern 0x20 0 0 255 0 240 255
+	select_pattern 0x30 0 0 255 0 240 255
+	select_pattern 0x40 0 255 255 255 255 255
+	select_pattern 0x50 255 255 0
+	select_pattern 0x60 255 255 0
+	select_pattern 0x70 255 0 0
+	select_pattern 0x80 242 133 0
+	select_pattern 0x90 0 0 255
+	select_pattern 0xa0 0 0 255
+	select_pattern 0xc0 100 160 220
+	select_pattern 0xd0 255 0 0
+	select_pattern 0xe0 100 160 220
+	cmd_off
+	cmd_speed 5
+}
+
+command="$1"
+[ -n "$command" ] || { usage; exit 1; }
+shift
+
+case "$command" in
+	-h|--help|help) usage; exit 0 ;;
+	status) cmd_status; exit 0 ;;
+esac
+
+[ "$command" = _expire ] && { cmd_expire "$1" "$2"; exit 0; }
+
+# take --duration (and --fade for it) out of the arguments (allowed anywhere
+# after the command); off keeps its own --fade
+set -f
+duration=""
+timer_fade=""
+args=""
+while [ $# -gt 0 ]; do
+	if [ "$1" = "--duration" ]; then
+		[ -n "$2" ] || die "--duration needs a value"
+		duration="$2"
+		shift 2
+	elif [ "$1" = "--fade" ] && [ "$command" != off ]; then
+		[ -n "$2" ] || die "--fade needs a value"
+		timer_fade="$2"
+		shift 2
+	else
+		args="$args $1"
+		shift
+	fi
+done
+set -- $args
+set +f
+if [ -n "$duration" ]; then
+	case "$command" in
+		on|blink|effect|rainbow) ;;
+		*) die "--duration is only for on, blink, effect and rainbow" ;;
+	esac
+	check_range "$duration" 1 86400 "duration"
+fi
+if [ -n "$timer_fade" ]; then
+	[ -n "$duration" ] || die "--fade needs --duration (or use: off --fade N)"
+	check_range "$timer_fade" 0 10 "fade"
+fi
+
+exec 9>"$LOCK"
+flock 9 || die "cannot lock $LOCK"
+
+case "$command" in
+	on)     cmd_solid 0xa0 on "$@" ;;
+	blink)  cmd_solid 0x90 blink "$@" ;;
+	color)  cmd_color "$@" ;;
+	off)    cmd_off_fade "$@" ;;
+	effect) cmd_effect "$@" ;;
+	speed)  cmd_speed "$1" ;;
+	reset)  cmd_reset ;;
+	rainbow) cmd_rainbow "$@" ;;
+	*) usage >&2; exit 1 ;;
+esac
+
+# reached only when the command succeeded (errors exit in die)
+case "$command" in
+	on|blink|effect|rainbow|off|reset) cancel_timer ;;
+esac
+[ -n "$duration" ] && start_timer "$duration" "${timer_fade:-1}"
+exit 0

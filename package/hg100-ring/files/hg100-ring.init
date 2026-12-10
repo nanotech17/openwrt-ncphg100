@@ -1,0 +1,12 @@
+#!/bin/sh /etc/rc.common
+# Apply the boot state of the NCP-HG100 outer LED ring (/etc/config/hg100-ring).
+
+START=95
+
+start() {
+	local command
+	config_load hg100-ring
+	config_get command boot command 'off'
+	# word splitting of $command is intended: it holds hg100-ring arguments
+	/usr/sbin/hg100-ring $command || logger -t hg100-ring "boot command failed: $command"
+}
